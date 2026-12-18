@@ -21,6 +21,9 @@ async function setup(t, overrides = {}) {
         for await (const chunk of req) raw += chunk;
         calls.push({ path: req.url, headers: req.headers, body: JSON.parse(raw) });
         if (req.url === "/redirect") res.writeHead(307, { location: "/other" });
+        if (req.url === "/hang") return;
+        if (req.url === "/bad-json") return res.end("not JSON");
+        if (req.url.startsWith("/status/")) res.writeHead(Number(req.url.slice(8)));
         if (req.url === "/fail") res.writeHead(500);
         res.end(JSON.stringify(req.url === "/chat" ? { sessionId: "test" } : { data: { vacancy_id: 7 } }));
     }));
@@ -81,7 +84,60 @@ test("disabled targets, upstream errors and redirects fail closed", async t => {
     assert.equal(calls.length, 2);
 });
 
-test("startup rejects missing token or incomplete Go configuration", () => {
+test("startup requires a token and separate service credentials", () => {
     assert.throws(() => config({ NESTJS_CHAT_URL: "http://localhost:3001/chat" }));
-    assert.throws(() => config({ API_GATEWAY_TOKEN: token, GO_MATCHING_URL: "http://localhost:8081/matches" }));
+    assert.throws(() => config({ API_GATEWAY_TOKEN: token, GO_MATCHING_API_KEY: token }));
+});
+
+test("missing targets return 503 without stopping the gateway", async t => {
+    const { post, base, calls } = await setup(t, { NESTJS_CHAT_URL: "", GO_MATCHING_URL: "", GO_MATCHING_API_KEY: "" });
+    assert.equal((await fetch(base + "/healthz")).status, 200);
+    for (const path of ["/chat", matching, "/ai"]) {
+        const response = await post(path, {});
+        assert.equal(response.status, 503);
+        assert.deepEqual(await response.json(), { error: "service_unavailable" });
+    }
+    assert.equal(calls.length, 0);
+});
+
+test("missing Go credentials disable only matching", async t => {
+    const { post, calls } = await setup(t, { GO_MATCHING_API_KEY: "" });
+    assert.equal((await post(matching, { vacancy_id: 7 })).status, 503);
+    assert.equal((await post("/chat", { action: "start" })).status, 200);
+    assert.deepEqual(calls.map(c => c.path), ["/chat"]);
+});
+
+test("connection refusal and timeout return 503, then the service can recover", async t => {
+    const { settings, post, origin } = await setup(t);
+    const route = settings.routes.get("/chat");
+    const unused = createServer();
+    unused.listen(0, "127.0.0.1");
+    await once(unused, "listening");
+    route.target = new URL("http://127.0.0.1:" + unused.address().port + "/chat");
+    await new Promise(resolve => unused.close(resolve));
+    const start = () => post("/chat", { action: "start" });
+    assert.equal((await start()).status, 503);
+    route.target = new URL(origin + "/hang");
+    route.timeout = 60;
+    assert.equal((await start()).status, 503);
+    route.target = new URL(origin + "/chat");
+    route.timeout = 1000;
+    assert.equal((await start()).status, 200);
+});
+
+test("upstream access failures are distinct from caller auth, unknown vacancies and malformed responses", async t => {
+    const { settings, post, origin } = await setup(t);
+    for (const [path, body] of [["/chat", { action: "start" }], [matching, { vacancy_id: 7 }], ["/ai", {}]]) {
+        const route = settings.routes.get(path);
+        for (const status of [401, 403, 408, 502, 503, 504]) {
+            route.target = new URL(origin + "/status/" + status);
+            const response = await post(path, body);
+            assert.equal(response.status, 503);
+            assert.deepEqual(await response.json(), { error: "service_unavailable" });
+        }
+        route.target = new URL(origin + "/bad-json");
+        assert.equal((await post(path, body)).status, 502);
+    }
+    settings.routes.get(matching).target = new URL(origin + "/status/404");
+    assert.equal((await post(matching, { vacancy_id: 7 })).status, 404);
 });

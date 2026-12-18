@@ -58,7 +58,8 @@ export function gateway(cfg, log = console.log) {
             return send(405, { error: "method_not_allowed" });
         }
         if (!authorized(req.headers.authorization, cfg.token)) return send(401, { error: "unauthorized" });
-        if (!route.target) return send(503, { error: "route_disabled" });
+        const unavailable = () => send(503, { error: "service_unavailable" });
+        if (!route.target) return unavailable();
         if (req.headers["content-type"]?.split(";")[0].trim() !== "application/json")
             return send(415, { error: "expected_json" });
         let payload;
@@ -81,9 +82,18 @@ export function gateway(cfg, log = console.log) {
             const headers = { "content-type": "application/json", "x-request-id": id };
             if (route.key) headers["x-api-key"] = route.key;
             const response = await fetch(route.target, {
-                method: "POST", headers, body: JSON.stringify(payload), redirect: "error",
+                method: "POST", headers, body: JSON.stringify(payload), redirect: "manual",
                 signal: AbortSignal.any([timeout, disconnected.signal]),
             });
+            // The caller already authenticated. An upstream refusal concerns our service credentials.
+            if ([401, 403, 408, 502, 503, 504].includes(response.status)) {
+                await response.body?.cancel();
+                return unavailable();
+            }
+            if (response.status >= 300 && response.status < 400) {
+                await response.body?.cancel();
+                return send(502, { error: "upstream_failed" });
+            }
             if (route.service === "ai") {
                 if (response.status === 204 || response.status === 205) {
                     res.writeHead(response.status);
@@ -94,15 +104,17 @@ export function gateway(cfg, log = console.log) {
             }
             if (!response.ok) {
                 await response.body?.cancel();
-                const status = route.service === "matching" && response.status === 404 ? 404 : response.status === 504 ? 504 : 502;
+                const status = route.service === "matching" && response.status === 404 ? 404 : 502;
                 return send(status, { error: "upstream_failed" });
             }
             const result = await response.json();
             if (route.service === "matching" && result?.data?.vacancy_id !== payload.vacancy_id)
                 return send(502, { error: "invalid_match_response" });
             return send(200, result);
-        } catch {
-            return send(timeout.aborted ? 504 : 502, { error: "upstream_unavailable" });
+        } catch (error) {
+            if (error instanceof SyntaxError && !timeout.aborted)
+                return send(502, { error: "invalid_upstream_json" });
+            return unavailable();
         }
     });
 }
