@@ -1,0 +1,12 @@
+{
+  "name": "pratsia-api-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node src/main.ts",
+    "dev": "node --env-file-if-exists=.env --watch src/main.ts",
+    "test": "node --test test/*.test.ts"
+  }
+}
