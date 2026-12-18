@@ -134,3 +134,37 @@ test("Google sign-in preserves URL-encoded form fields", async t => {
     assert.equal(data.body, form.toString());
     assert.match(data.headers["content-type"], /^application\/x-www-form-urlencoded/);
 });
+
+test("private matching uses Go instead of Next.js and isolates credentials", async t => {
+    const calls: any[] = [];
+    const go = http.createServer(async (req, res) => {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        calls.push({ headers: req.headers, url: req.url, body: JSON.parse(body) });
+        res.end(JSON.stringify({ data: { vacancy_id: 7, evaluated: 1, matches: [{ CVID: 1, Score: 88 }] } }));
+    });
+    const target = await listen(go);
+    t.after(() => { go.close(); go.closeAllConnections(); });
+    const token = "t".repeat(32);
+    const { base, hits, logs } = await setup(t, {
+        API_GATEWAY_TOKEN: token, GO_MATCHING_API_KEY: "go-secret", GO_MATCHING_ORIGIN: target,
+    });
+    const post = (auth: string, id: number) => fetch(base + "/internal/matching/v1/matches", {
+        method: "POST", headers: { authorization: "Bearer " + auth, cookie: "secret=1",
+            "x-api-key": "fake", "content-type": "application/json" },
+        body: JSON.stringify({ vacancy_id: id, top: 5, workers: 60 }),
+    });
+    assert.equal((await post("bad", 7)).status, 401);
+    assert.equal((await post(token, -1)).status, 400);
+    const response = await post(token, 7);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).data.matches[0].Score, 88);
+    assert.equal(hits(), 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/v1/matches");
+    assert.deepEqual(calls[0].body, { vacancy_id: 7, top: 5 });
+    assert.equal(calls[0].headers["x-api-key"], "go-secret");
+    assert.equal(calls[0].headers.cookie, undefined);
+    assert.equal(calls[0].headers.authorization, undefined);
+    assert.doesNotMatch(logs.join(), /go-secret|tttttttt/);
+});

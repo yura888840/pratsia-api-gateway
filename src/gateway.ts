@@ -1,6 +1,6 @@
 import http from "node:http";
 import https from "node:https";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { pipeline } from "node:stream";
 import type { config } from "./config.ts";
 import { methods } from "./routes.ts";
@@ -72,6 +72,51 @@ function proxy(req: http.IncomingMessage, res: http.ServerResponse, cfg: Setting
     out.end(body);
 }
 
+const matchPath = "/internal/matching/v1/matches";
+
+async function match(req: http.IncomingMessage, res: http.ServerResponse, cfg: Settings, id: string) {
+    const target = cfg.matching;
+    if (!target) return send(res, 503, { error: "matching_disabled" });
+    if (req.method !== "POST") {
+        res.setHeader("allow", "POST");
+        return send(res, 405, { error: "method_not_allowed" });
+    }
+    const supplied = Buffer.from(req.headers.authorization ?? "");
+    const expected = Buffer.from("Bearer " + target.token);
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
+        return send(res, 401, { error: "unauthorized" });
+    if (req.headers["content-type"]?.split(";")[0].trim() !== "application/json")
+        return send(res, 415, { error: "expected_json" });
+    const body = await readBody(req, Math.min(1024, cfg.maxBody));
+    if (!body) {
+        res.setHeader("connection", "close");
+        return send(res, 413, { error: "body_too_large" });
+    }
+    const { vacancy_id, top = 100 } = JSON.parse(body.toString()) ?? {};
+    if (!Number.isSafeInteger(vacancy_id) || vacancy_id < 1 || !Number.isInteger(top) || top < 1 || top > 1000)
+        return send(res, 400, { error: "invalid_matching_request" });
+
+    const timeout = AbortSignal.timeout(Math.min(15000, cfg.timeout));
+    const controller = new AbortController();
+    res.once("close", () => controller.abort());
+    try {
+        const response = await fetch(new URL("/api/v1/matches", target.origin), {
+            method: "POST", redirect: "error", signal: AbortSignal.any([timeout, controller.signal]),
+            headers: { "content-type": "application/json", "x-api-key": target.key, "x-request-id": id },
+            body: JSON.stringify({ vacancy_id, top }),
+        });
+        if (!response.ok) {
+            await response.body?.cancel();
+            return send(res, response.status === 404 ? 404 : 502, { error: "matching_failed" });
+        }
+        const result = await response.json();
+        if (result?.data?.vacancy_id !== vacancy_id) return send(res, 502, { error: "invalid_match_response" });
+        return send(res, 200, result);
+    } catch {
+        return send(res, timeout.aborted ? 504 : 502, { error: "matching_unavailable" });
+    }
+}
+
 export function gateway(cfg: Settings, log = console.log) {
     return http.createServer({ requestTimeout: 30000, headersTimeout: 10000 }, async (req, res) => {
         const id = randomUUID();
@@ -82,10 +127,14 @@ export function gateway(cfg: Settings, log = console.log) {
         res.setHeader("cache-control", "no-store");
         res.setHeader("x-content-type-options", "nosniff");
         res.on("finish", () => log(JSON.stringify({
-            id, method: req.method, path: allowed || path === "/healthz" ? path : "unknown",
+            id, method: req.method, path: allowed || path === matchPath || path === "/healthz" ? path : "unknown",
             status: res.statusCode, ms: Date.now() - started,
         })));
         if (path === "/healthz" && req.method === "GET") return send(res, 200, { ok: true });
+        if (req.url === matchPath) {
+            try { return await match(req, res, cfg, id); }
+            catch { return send(res, 400, { error: "invalid_request" }); }
+        }
         if (!allowed) return send(res, 404, { error: "unknown_route" });
         if (!allowed.includes(req.method ?? "")) {
             res.setHeader("allow", allowed.join(", "));

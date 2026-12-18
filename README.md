@@ -91,3 +91,23 @@ docker run --rm --network pratsia -p 127.0.0.1:8080:8080 \
   -e NEXTJS_ORIGIN=http://nextjs:3000 \
   -e PRATSIA_ORIGIN=https://pratsia.com.ua pratsia-gateway
 ```
+
+## Next.js как клиент шлюза
+
+Для подбора кандидатов запрос инициирует сервер Next.js. Публичный POST /api/employer с action=matchCandidates обрабатывается в Next.js. После проверки владельца Next.js вызывает отдельный внутренний путь, который всегда направлен в Go. Проксирование публичных /api/* через Nginx для этого сценария необязательно.
+
+```mermaid
+sequenceDiagram
+    participant N as Next.js
+    participant G as Gateway
+    participant M as Go Matching
+    N->>G: POST /internal/matching/v1/matches
+    G->>M: POST /api/v1/matches
+    M-->>G: CVID и Score
+    G-->>N: JSON результата
+```
+
+- На Next.js установи API_GATEWAY_ORIGIN на внутренний адрес шлюза и задай MATCHING_VACANCY_MAP для соответствия UUID и числового ID.
+- В обоих процессах задай общий API_GATEWAY_TOKEN от 32 символов, например через `openssl rand -hex 32`. Внутренний запрос требует Authorization Bearer с этим токеном. Не публикуй /internal/ через Nginx.
+- Только на шлюзе задай GO_MATCHING_ORIGIN (например http://127.0.0.1:8081) и GO_MATCHING_API_KEY. Используй отдельный ключ API_KEY из Go. Разреши IP шлюза на стороне Go и задай Go PORT=8081 для исключения конфликта портов. Между хостами используй TLS.
+- Без трёх параметров шлюза функция отключена. Неполная конфигурация останавливает запуск. Внутреннее тело — `{"vacancy_id":42,"top":20}`. В Go передаются только эти два поля и служебные заголовки с X-API-Key. Cookies и токен Next.js не пересылаются. Тайм-аут ограничен меньшим из UPSTREAM_TIMEOUT_MS и 15 секунд.
