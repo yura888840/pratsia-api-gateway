@@ -1,3 +1,4 @@
+import { rateLimiter } from "./rate-limit.js";
 import http from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 
@@ -35,7 +36,8 @@ function project(body, matching) {
 }
 
 export function gateway(cfg, log = console.log) {
-    return http.createServer({ requestTimeout: 30000, headersTimeout: 10000 }, async (req, res) => {
+    const limiter = cfg.rate ? rateLimiter(cfg.rate) : null;
+    const server = http.createServer({ requestTimeout: 30000, headersTimeout: 10000 }, async (req, res) => {
         const id = randomUUID();
         const started = Date.now();
         const route = cfg.routes.get(req.url);
@@ -75,6 +77,22 @@ export function gateway(cfg, log = console.log) {
         }
         if (route.service !== "ai" && !payload) return send(400, { error: "invalid_request" });
 
+        if (limiter) {
+            // Only a token-authenticated service can supply this pseudonymous identity.
+            const idHeader = req.headers["x-rate-limit-subject"];
+            const subject = /^[a-f0-9]{64}$/.test(idHeader ?? "") ? idHeader : "shared";
+            try {
+                const retry = await limiter.retryAfter(route.service, subject);
+                if (retry) {
+                    res.setHeader("Retry-After", String(retry));
+                    return send(429, { error: "rate_limit_exceeded", retryAfter: retry });
+                }
+            } catch {
+                log(JSON.stringify({ id, event: "rate_limit_unavailable", service: route.service }));
+                return unavailable();
+            }
+            if (res.destroyed) return;
+        }
         const timeout = AbortSignal.timeout(route.timeout);
         const disconnected = new AbortController();
         res.once("close", () => disconnected.abort());
@@ -117,4 +135,6 @@ export function gateway(cfg, log = console.log) {
             return unavailable();
         }
     });
+    if (limiter) server.once("close", () => limiter.close());
+    return server;
 }

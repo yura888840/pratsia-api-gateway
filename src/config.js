@@ -1,3 +1,5 @@
+import { rateConfig } from "./rate-limit.js";
+
 // Fixed ingress paths. Destinations can only come from the gateway environment.
 export function config(env = process.env) {
     const token = env.API_GATEWAY_TOKEN?.trim();
@@ -25,5 +27,5 @@ export function config(env = process.env) {
     // Keep previously deployed callers working during migration.
     routes.set("/matchCandidates", routes.get("/matching"));
     routes.set("/internal/matching/v1/matches", routes.get("/matching"));
-    return { token, routes, port, host: env.HOST ?? "127.0.0.1" };
+    return { rate: rateConfig(env), token, routes, port, host: env.HOST ?? "127.0.0.1" };
 }
